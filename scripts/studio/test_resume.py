@@ -8,6 +8,34 @@ import engine
 
 
 class RetryTests(unittest.TestCase):
+    def test_issue25_targeted_plan_repair(self):
+        visible = {"do": "visible", "selector": "#mission"}
+        click = {"do": "click", "selector": "#start"}
+        check = {"do": "text", "selector": "#mission", "value": "다음 미션"}
+        good = [visible, click, check]
+        for original, replacement, success in [
+            ([visible, click], good, True),
+            ([visible, click, visible], good, True),
+            ([visible, click], [visible, click, visible], False),
+        ]:
+            scenario = {"name": "보너스 갱신", "seed": {"game": "seed"}, "steps": original}
+            other = {"name": "다른 조작", "steps": good}
+            plan = {"mode": "update-game", "summary": "미션 갱신", "entry": "index.html",
+                    "steps": [{"goal": "미션 갱신", "files": {"script.js": "write"}}],
+                    "tests": [other, scenario]}
+            ai = Mock()
+            ai.ask.side_effect = [{"report": "팀 검토"} for _ in engine.ROLES] + [plan, {"steps": replacement}]
+            with self.subTest(original=original, success=success):
+                if success:
+                    fixed, _ = engine.build_plan(ai, "미션 갱신", {}, {})
+                    self.assertEqual(fixed, plan | {"tests": [other, scenario | {"steps": good}]})
+                else:
+                    with self.assertRaises(engine.ScenarioStepsError):
+                        engine.build_plan(ai, "미션 갱신", {}, {})
+                self.assertEqual(ai.ask.call_count, len(engine.ROLES) + 2)
+                self.assertEqual(ai.ask.call_args.args[1]["scenario"], scenario)
+                self.assertNotIn("previous_plan", ai.ask.call_args.args[1])
+
     def test_wait_for_tokens_before_retry(self):
         error = engine.GroqRateLimit({"Retry-After": "5", "x-ratelimit-reset-tokens": "41.79s"})
         with patch.object(engine, "request", side_effect=[error, {"ok": True}]), patch.object(engine.time, "sleep") as wait:

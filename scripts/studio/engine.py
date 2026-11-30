@@ -237,6 +237,12 @@ def string(value, limit):
     return isinstance(value, str) and 0 < len(value.strip()) <= limit
 
 
+class ScenarioStepsError(Stop):
+    def __init__(self, number, reason):
+        self.number = number
+        super().__init__(f"시나리오 {number}: {reason}")
+
+
 def validate_plan(plan, inventory):
     require(isinstance(plan, dict) and set(plan) == {"summary", "mode", "entry", "steps", "tests"}, "계획 형식 오류")
     require(string(plan["summary"], 1200) and plan["mode"] in ("update-game", "new-game", "replace-game"),
@@ -288,8 +294,8 @@ def validate_plan(plan, inventory):
             require(size <= 4096, f"시나리오 {number}: seed는 4096바이트 이하여야 합니다.")
         actions = scenario["steps"]
         count = len(actions) if isinstance(actions, list) else 0
-        require(isinstance(actions, list) and 3 <= count <= 14,
-                f"시나리오 {number}: 단계 수 {count}개. 허용 범위 3~14개.")
+        if not 3 <= count <= 14:
+            raise ScenarioStepsError(number, f"단계 수 {count}개. 허용 범위 3~14개.")
         changed = False
         checked = False
         for action in actions:
@@ -307,7 +313,8 @@ def validate_plan(plan, inventory):
                 changed = True
             if kind == "text" and changed:
                 checked = True
-        require(checked, f"시나리오 {number}: 조작 후 화면의 실제 텍스트를 검증해야 합니다.")
+        if not checked:
+            raise ScenarioStepsError(number, "조작 후 화면의 실제 텍스트를 검증해야 합니다.")
 
 
 def validate_task_plan(plan, inventory, task):
@@ -418,6 +425,20 @@ def build_plan(ai, task, inventory, assets):
     payload = context | {"team_reports": reports}
     plan = ai.ask(prompt, payload, 4200)
     try:
+        validate_task_plan(plan, inventory, task)
+    except ScenarioStepsError as error:
+        position = error.number - 1
+        scenario = plan["tests"][position]
+        print(f"계획 검증 실패, 해당 시나리오 단계만 한 번 보정: {error}", flush=True)
+        correction = ai.ask(
+            '이 시나리오의 목적과 초기 상태를 유지하고 {"steps":[...]}만 반환하세요. '
+            '3~14단계로 작성하고 click, drag 또는 key 뒤에 text로 실제 화면의 예상 문구를 검사하세요. '
+            'visible/text/click은 selector, text는 value, drag는 selector와 target, key는 value, reload는 do만 사용합니다.',
+            {"request": task, "summary": plan["summary"], "scenario": scenario, "error": str(error)}, 1800)
+        require(isinstance(correction, dict) and set(correction) == {"steps"}, "시나리오 단계 보정 응답 오류")
+        tests = plan["tests"].copy()
+        tests[position] = scenario | {"steps": correction["steps"]}
+        plan = plan | {"tests": tests}
         validate_task_plan(plan, inventory, task)
     except Stop as error:
         print(f"계획 검증 실패, 한 번 보정: {error}", flush=True)
