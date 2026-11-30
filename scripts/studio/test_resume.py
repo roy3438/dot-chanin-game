@@ -24,7 +24,7 @@ class RetryTests(unittest.TestCase):
                     "steps": [{"goal": "미션 갱신", "files": {"script.js": "write"}}],
                     "tests": [other, scenario]}
             ai = Mock()
-            ai.ask.side_effect = [{"report": "팀 검토"} for _ in engine.ROLES] + [plan, {"steps": replacement}]
+            ai.ask.side_effect = [{"report": "팀 검토"} for _ in engine.ROLES] + [plan, {"2": replacement}]
             with self.subTest(original=original, success=success):
                 if success:
                     fixed, _ = engine.build_plan(ai, "미션 갱신", {}, {})
@@ -33,8 +33,28 @@ class RetryTests(unittest.TestCase):
                     with self.assertRaises(engine.ScenarioStepsError):
                         engine.build_plan(ai, "미션 갱신", {}, {})
                 self.assertEqual(ai.ask.call_count, len(engine.ROLES) + 2)
-                self.assertEqual(ai.ask.call_args.args[1]["scenario"], scenario)
+                self.assertEqual(ai.ask.call_args.args[1]["scenarios"], {"2": scenario})
                 self.assertNotIn("previous_plan", ai.ask.call_args.args[1])
+
+    def test_collect_and_correct_multiple_scenarios_once(self):
+        click = {"do": "click", "selector": "#start"}
+        check = {"do": "text", "selector": "#mission", "value": "다음"}
+        good = [click, {"do": "reload"}, check]
+        tests = [{"name": "문구", "steps": [click, click, click]},
+                 {"name": "유지", "steps": good},
+                 {"name": "새로고침", "steps": [click, {"do": "reload", "extra": "bad"}, check]}]
+        plan = {"mode": "update-game", "summary": "갱신", "entry": "index.html",
+                "steps": [{"goal": "갱신", "files": {"script.js": "write"}}], "tests": tests}
+        ai = Mock()
+        ai.ask.side_effect = [{"report": "검토"} for _ in engine.ROLES] + [plan, {"1": good, "3": good}]
+        fixed, _ = engine.build_plan(ai, "갱신", {}, {})
+        payload = ai.ask.call_args.args[1]
+        self.assertEqual(set(payload["scenarios"]), {"1", "3"})
+        self.assertIn("단계 2", payload["errors"][3][0])
+        self.assertIn("extra", payload["errors"][3][0])
+        self.assertIn("허용 필드 ['do']", payload["errors"][3][0])
+        self.assertEqual(fixed["tests"][1], tests[1])
+        self.assertEqual(ai.ask.call_count, len(engine.ROLES) + 2)
 
     def test_wait_for_tokens_before_retry(self):
         error = engine.GroqRateLimit({"Retry-After": "5", "x-ratelimit-reset-tokens": "41.79s"})

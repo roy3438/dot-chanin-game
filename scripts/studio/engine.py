@@ -237,10 +237,53 @@ def string(value, limit):
     return isinstance(value, str) and 0 < len(value.strip()) <= limit
 
 
+ACTION_FIELDS = {"visible": ["do", "selector"], "text": ["do", "selector", "value"],
+                 "click": ["do", "selector"], "drag": ["do", "selector", "target"],
+                 "key": ["do", "value"], "reload": ["do"]}
+ACTION_KEYS = ("ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space", "Enter", "Escape")
+
+
 class ScenarioStepsError(Stop):
-    def __init__(self, number, reason):
-        self.number = number
-        super().__init__(f"시나리오 {number}: {reason}")
+    def __init__(self, issues):
+        self.issues = issues
+        super().__init__("\n".join(f"시나리오 {number}: {reason}"
+                                   for number, reasons in issues.items() for reason in reasons))
+
+
+def step_errors(actions):
+    errors = []
+    if not isinstance(actions, list):
+        return ["steps는 3~14개 명령의 배열이어야 합니다."]
+    if not 3 <= len(actions) <= 14:
+        errors.append(f"단계 수 {len(actions)}개. 허용 범위 3~14개.")
+    changed = checked = False
+    for number, action in enumerate(actions, 1):
+        if not isinstance(action, dict):
+            errors.append(f"단계 {number}: 실제 {type(action).__name__}, 허용 형식은 do 필드가 있는 객체.")
+            continue
+        kind = action.get("do")
+        fields = ACTION_FIELDS.get(kind) if isinstance(kind, str) else None
+        prefix = f"단계 {number}: 명령 {str(kind)[:60]!r}, 실제 필드 {sorted(action)}"
+        if not fields:
+            errors.append(f"{prefix}, 허용 명령 {list(ACTION_FIELDS)}")
+            continue
+        if set(action) != set(fields):
+            errors.append(f"{prefix}, 허용 필드 {fields}")
+            continue
+        invalid = [key for key in fields if not string(action[key], 150)]
+        if invalid:
+            errors.append(f"{prefix}, {invalid} 값은 1~150자 문자열이어야 합니다.")
+            continue
+        if kind == "key" and action["value"] not in ACTION_KEYS:
+            errors.append(f"{prefix}, 실제 키 {action['value']!r}, 허용 키 {ACTION_KEYS}")
+            continue
+        if kind in ("click", "drag", "key"):
+            changed = True
+        if kind == "text" and changed:
+            checked = True
+    if not checked:
+        errors.append("조작 후 화면의 실제 텍스트를 검증해야 합니다.")
+    return errors
 
 
 def validate_plan(plan, inventory):
@@ -279,6 +322,7 @@ def validate_plan(plan, inventory):
         require(entry == "index.html", "기존 게임의 진입점은 루트 index.html이어야 합니다.")
     tests = plan["tests"]
     require(isinstance(tests, list) and 1 <= len(tests) <= 6, "브라우저 시나리오 1~6개가 필요합니다.")
+    issues = {}
     for number, scenario in enumerate(tests, 1):
         require(isinstance(scenario, dict) and set(scenario) in ({"name", "steps"}, {"name", "steps", "seed"}) and
                 string(scenario["name"], 70), "브라우저 시나리오 이름 오류")
@@ -292,29 +336,11 @@ def validate_plan(plan, inventory):
             except (TypeError, ValueError, OverflowError):
                 raise Stop(f"시나리오 {number}: seed는 유효한 JSON이어야 합니다.") from None
             require(size <= 4096, f"시나리오 {number}: seed는 4096바이트 이하여야 합니다.")
-        actions = scenario["steps"]
-        count = len(actions) if isinstance(actions, list) else 0
-        if not 3 <= count <= 14:
-            raise ScenarioStepsError(number, f"단계 수 {count}개. 허용 범위 3~14개.")
-        changed = False
-        checked = False
-        for action in actions:
-            require(isinstance(action, dict), "브라우저 단계 형식 오류")
-            kind = action.get("do")
-            formats = {"visible": {"do", "selector"}, "text": {"do", "selector", "value"},
-                       "click": {"do", "selector"}, "drag": {"do", "selector", "target"},
-                       "key": {"do", "value"}, "reload": {"do"}}
-            require(isinstance(kind, str) and kind in formats and set(action) == formats[kind] and
-                    all(string(value, 150) for value in action.values()), "브라우저 명령 형식 오류")
-            require(kind != "key" or action["value"] in (
-                "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space", "Enter", "Escape"
-            ), "지원하지 않는 키 입력")
-            if kind in ("click", "drag", "key"):
-                changed = True
-            if kind == "text" and changed:
-                checked = True
-        if not checked:
-            raise ScenarioStepsError(number, "조작 후 화면의 실제 텍스트를 검증해야 합니다.")
+        errors = step_errors(scenario["steps"])
+        if errors:
+            issues[number] = errors
+    if issues:
+        raise ScenarioStepsError(issues)
 
 
 def validate_task_plan(plan, inventory, task):
@@ -427,17 +453,18 @@ def build_plan(ai, task, inventory, assets):
     try:
         validate_task_plan(plan, inventory, task)
     except ScenarioStepsError as error:
-        position = error.number - 1
-        scenario = plan["tests"][position]
         print(f"계획 검증 실패, 해당 시나리오 단계만 한 번 보정: {error}", flush=True)
+        affected = {str(n): plan["tests"][n - 1] for n in error.issues}
         correction = ai.ask(
-            '이 시나리오의 목적과 초기 상태를 유지하고 {"steps":[...]}만 반환하세요. '
-            '3~14단계로 작성하고 click, drag 또는 key 뒤에 text로 실제 화면의 예상 문구를 검사하세요. '
-            'visible/text/click은 selector, text는 value, drag는 selector와 target, key는 value, reload는 do만 사용합니다.',
-            {"request": task, "summary": plan["summary"], "scenario": scenario, "error": str(error)}, 1800)
-        require(isinstance(correction, dict) and set(correction) == {"steps"}, "시나리오 단계 보정 응답 오류")
+            '각 시나리오의 목적과 초기 상태를 유지하세요. 시나리오 번호를 키로, 전체 수정 단계 배열을 값으로 '
+            '가진 JSON 객체만 반환하세요. 각 배열은 3~14단계이며 click, drag 또는 key 뒤에 text로 결과를 검증하세요.',
+            {"request": task, "summary": plan["summary"], "scenarios": affected, "errors": error.issues,
+             "allowed_fields": ACTION_FIELDS, "allowed_keys": ACTION_KEYS}, min(4200, 1800 * len(affected)))
+        require(isinstance(correction, dict) and set(correction) == set(affected),
+                f"보정 응답의 시나리오 번호가 필요합니다: {list(affected)}")
         tests = plan["tests"].copy()
-        tests[position] = scenario | {"steps": correction["steps"]}
+        for key, scenario in affected.items():
+            tests[int(key) - 1] = scenario | {"steps": correction[key]}
         plan = plan | {"tests": tests}
         validate_task_plan(plan, inventory, task)
     except Stop as error:
