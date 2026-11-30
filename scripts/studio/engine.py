@@ -345,6 +345,8 @@ def validate_plan(plan, inventory):
 
 def validate_task_plan(plan, inventory, task):
     validate_plan(plan, inventory)
+    if bonus_request(task):
+        bonus_case(plan)
     if "[dot-chain-levels]" not in task:
         return
 
@@ -418,15 +420,40 @@ def validate_task_plan(plan, inventory, task):
             "해금·재도전·긴 연결·최종 클리어·음소거 시험을 모두 넣어야 합니다.")
 
 
+def bonus_request(task):
+    return "보너스 미션" in task and any(word in task for word in ("다음", "다른", "갱신"))
+
+
+def bonus_case(plan):
+    for case in plan["tests"]:
+        if not case.get("seed", {}).get("dot-chain-v1"):
+            continue
+        rounds = []
+        for action in case["steps"]:
+            if action["do"] == "drag":
+                rounds.append({})
+            elif action["do"] == "text" and rounds:
+                rounds[-1][action["selector"]] = action["value"]
+        if (len(rounds) == 2 and all("#mission-text" in r and r.get("#score", "").isdigit() for r in rounds)
+                and rounds[0]["#mission-text"] != rounds[1]["#mission-text"]
+                and int(rounds[0]["#score"]) < int(rounds[1]["#score"])):
+            return case
+    raise Stop("연속 두 드래그 각각의 #mission-text와 보상 포함 #score 기대값이 필요합니다.")
+
+
+def save_planning(path, state):
+    if path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(canonical(state), encoding="utf-8")
+        temp.replace(path)
+
+
 def build_plan(ai, task, inventory, assets):
     context = {"request": task, "source": source_context(assets), "file_inventory": sorted(assets)}
-    reports = {}
-    for role, instructions in ROLES.items():
-        report = ai.ask(f"{role} 담당. {instructions} {{\"report\":\"800자 이내\"}} 형식.",
-                        {"request": task, "file_inventory": context["file_inventory"],
-                         "prior_team_reports": reports}, 1200).get("report")
-        require(string(report, 1000), f"{role} 보고서 형식 오류")
-        reports[role] = report
+    cache = os.environ.get("STUDIO_PLAN_FILE")
+    path = Path(cache) if cache else None
+    state = json.loads(path.read_text()) if path and path.is_file() else {}
     prompt = (
         "프로젝트 관리자. 요청과 팀 보고서를 검토하고 개발을 의존성 순서로 최대 6단계로 나눕니다. "
         'JSON 형식: {"summary":"승인 범위, 게임 규칙, 제약",'
@@ -448,8 +475,21 @@ def build_plan(ai, task, inventory, assets):
         "클리어 직전 보드·해금 상태만 준비한 뒤 실제 클릭·드래그로 결과를 만드세요. "
         "reload에는 seed를 다시 쓰지 않습니다. 테스트 버튼이나 결과를 미리 저장하는 방식은 금지합니다. "
         "키보드 전용 시험이면 모바일 사용자를 위한 별도 조작 시나리오도 넣으세요.")
+    if bonus_request(task):
+        prompt += (" 결정적 보드에서 연속 두 번 드래그해 각각 달성하고 매번 #mission-text의 다른 미션 문구와 "
+                   "#score의 기본점수 및 보상을 합산한 정확한 숫자를 검사하는 단일 시나리오를 포함하세요.")
+    if not state:
+        result = ai.ask(prompt + ' 위 계획은 plan에, 다섯 역할별 검토는 reports에 담은 객체를 반환하세요.',
+                        context | {"roles": ROLES}, 6500)
+        reports = result.get("reports")
+        require(isinstance(reports, dict) and set(reports) == set(ROLES)
+                and all(string(v, 1000) for v in reports.values()), "팀별 검토 형식 오류")
+        state = {"reports": reports, "original": result.get("plan"), "task": task}
+        save_planning(path, state)
+    require(state["task"] == task, "저장된 기획 요청 불일치")
+    reports = state["reports"]
+    plan = state.get("candidate", state["original"])
     payload = context | {"team_reports": reports}
-    plan = ai.ask(prompt, payload, 4200)
     try:
         validate_task_plan(plan, inventory, task)
     except ScenarioStepsError as error:
@@ -466,11 +506,15 @@ def build_plan(ai, task, inventory, assets):
         for key, scenario in affected.items():
             tests[int(key) - 1] = scenario | {"steps": correction[key]}
         plan = plan | {"tests": tests}
+        state["candidate"] = plan
+        save_planning(path, state)
         validate_task_plan(plan, inventory, task)
     except Stop as error:
         print(f"계획 검증 실패, 한 번 보정: {error}", flush=True)
         plan = ai.ask(prompt + " 검증 오류를 수정하고 전체 계획을 다시 반환하세요.",
                       payload | {"validation_error": str(error), "previous_plan": plan}, 4200)
+        state["candidate"] = plan
+        save_planning(path, state)
         validate_task_plan(plan, inventory, task)
     return plan, reports
 
@@ -832,14 +876,23 @@ def deploy_candidate(ai, plan, task, baseline, qa, progress, groq_step_two=False
 
     qa_plan = plan | {"dot_chain_regression": (
         plan["mode"] != "replace-game" and
-        b"dot-chain-v1" in baseline["index.html"] and b'id="path-layer"' in baseline["index.html"]
+        any(b"dot-chain-v1" in data for name, data in baseline.items() if name.endswith((".html", ".js"))) and b'id="path-layer"' in baseline["index.html"]
     )}
+    if qa_plan["dot_chain_regression"] and plan["entry"] == "index.html":
+        previous = ROOT / "scripts/studio/issue8-plan.json"
+        if previous.is_file():
+            saved_cases = json.loads(previous.read_text())["tests"]
+            victory = saved_cases[0]
+            before_next = next(i for i, action in enumerate(victory["steps"]) if action.get("selector") == "#next-level")
+            unlock = victory | {"name": "승리 직후 해금 저장", "steps": [
+                *victory["steps"][:before_next], {"do": "unlock-saved"}, {"do": "reload"}, {"do": "unlock-saved"}]}
+            qa_plan["tests"] = [*plan["tests"], *saved_cases, unlock]
     collaboration_model = os.environ.get("COLLAB_MODEL", "").strip()
     if collaboration_model:
         ai.model = collaboration_model
         ai.checked = False
     if "[dot-chain-levels]" in task:
-        qa_plan["tests"] = [*plan["tests"], level_two_negative(plan), *level_continuity_cases()]
+        qa_plan["tests"] = [*qa_plan["tests"], level_two_negative(plan), *level_continuity_cases()]
     if review is None:
         progress("QA 코드 검토")
         review = ai.ask('QA 담당. 승인 범위, 규칙, 모바일 조작과 코드 오류를 검토. '
@@ -1112,6 +1165,11 @@ def main():
             task = plan_cmd[1].strip()
             require(string(task, 4000), "업무 지시는 1~4000자 범위여야 합니다.")
             plan, reports = build_plan(ai, task, inventory, assets)
+            if bonus_request(task):
+                case = bonus_case(plan)
+                passed, log = run_qa(assets, {"entry": plan["entry"], "tests": [case],
+                                              "dot_chain_regression": False, "baseline_bonus_probe": True})
+                require(passed, "기준 게임에서 목표 미션 차이를 증명하지 못했습니다: " + log[-1200:])
             envelope = {"issue": issue, "branch": base_branch, "base": base, "task": task, "plan": plan}
             message = plan_message(envelope, reports)
             require(len(message.encode()) <= 64_000, "계획 댓글이 너무 큽니다. 작업 범위를 줄이세요.")
@@ -1122,7 +1180,7 @@ def main():
             envelope = read_approval(issue, plan_id, base_branch, base, inventory, retry=bool(retry))
             claim(issue, plan_id, retry_comment_id=approval_id if retry else None)
             checkpoint = None
-            if os.environ.get("STUDIO_CHECKPOINT") and retry and retry[2]:
+            if os.environ.get("STUDIO_CHECKPOINT"):
                 checkpoint = Checkpoint(os.environ["STUDIO_CHECKPOINT"], [issue, approval_id, plan_id, base])
             updated, scope, repairs = deploy_candidate(
                 ai, envelope["plan"], envelope["task"], assets, run_qa, progress,

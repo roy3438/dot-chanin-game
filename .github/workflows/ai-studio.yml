@@ -35,13 +35,21 @@ jobs:
         id: resume
         shell: python
         run: |
-          import json, os, re
+          import hashlib, json, os, re
           with open(os.environ["GITHUB_EVENT_PATH"]) as event:
-              body = json.load(event)["comment"]["body"].strip()
-          match = re.fullmatch(r"/studio retry ([1-9][0-9]{0,19}) groq-step-2", body)
-          if match:
-              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                  print("approval=" + match[1], file=output)
+              event = json.load(event)
+              body = event["comment"]["body"].strip()
+          key = ""
+          if body.startswith("/studio plan "):
+              key = "plan-" + hashlib.sha256(body.encode()).hexdigest()
+          elif re.fullmatch(r"/studio approve [1-9][0-9]{0,19}", body):
+              key = str(event["comment"]["id"])
+          else:
+              match = re.fullmatch(r"/studio retry ([1-9][0-9]{0,19})(?: groq-step-2)?", body)
+              if match:
+                  key = match[1]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("approval=" + key, file=output)
       - name: Restore approved candidate
         if: steps.resume.outputs.approval != ''
         env:
@@ -51,6 +59,7 @@ jobs:
         run: python3 -I scripts/studio/checkpoint_artifact.py restore
       - name: Run studio
         env:
+          STUDIO_PLAN_FILE: ${{ runner.temp }}/studio-checkpoint/candidate.json
           STUDIO_CHECKPOINT: ${{ runner.temp }}/studio-checkpoint
           GH_TOKEN: ${{ github.token }}
           STUDIO_REPAIR_BYTES: ${{ vars.STUDIO_REPAIR_BYTES }}

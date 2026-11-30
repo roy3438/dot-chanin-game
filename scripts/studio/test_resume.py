@@ -24,7 +24,7 @@ class RetryTests(unittest.TestCase):
                     "steps": [{"goal": "미션 갱신", "files": {"script.js": "write"}}],
                     "tests": [other, scenario]}
             ai = Mock()
-            ai.ask.side_effect = [{"report": "팀 검토"} for _ in engine.ROLES] + [plan, {"2": replacement}]
+            ai.ask.side_effect = [{"reports": dict.fromkeys(engine.ROLES, "검토"), "plan": plan}, {"2": replacement}]
             with self.subTest(original=original, success=success):
                 if success:
                     fixed, _ = engine.build_plan(ai, "미션 갱신", {}, {})
@@ -32,7 +32,7 @@ class RetryTests(unittest.TestCase):
                 else:
                     with self.assertRaises(engine.ScenarioStepsError):
                         engine.build_plan(ai, "미션 갱신", {}, {})
-                self.assertEqual(ai.ask.call_count, len(engine.ROLES) + 2)
+                self.assertEqual(ai.ask.call_count, 2)
                 self.assertEqual(ai.ask.call_args.args[1]["scenarios"], {"2": scenario})
                 self.assertNotIn("previous_plan", ai.ask.call_args.args[1])
 
@@ -46,7 +46,7 @@ class RetryTests(unittest.TestCase):
         plan = {"mode": "update-game", "summary": "갱신", "entry": "index.html",
                 "steps": [{"goal": "갱신", "files": {"script.js": "write"}}], "tests": tests}
         ai = Mock()
-        ai.ask.side_effect = [{"report": "검토"} for _ in engine.ROLES] + [plan, {"1": good, "3": good}]
+        ai.ask.side_effect = [{"reports": dict.fromkeys(engine.ROLES, "검토"), "plan": plan}, {"1": good, "3": good}]
         fixed, _ = engine.build_plan(ai, "갱신", {}, {})
         payload = ai.ask.call_args.args[1]
         self.assertEqual(set(payload["scenarios"]), {"1", "3"})
@@ -54,7 +54,22 @@ class RetryTests(unittest.TestCase):
         self.assertIn("extra", payload["errors"][3][0])
         self.assertIn("허용 필드 ['do']", payload["errors"][3][0])
         self.assertEqual(fixed["tests"][1], tests[1])
-        self.assertEqual(ai.ask.call_count, len(engine.ROLES) + 2)
+        self.assertEqual(ai.ask.call_count, 2)
+
+    def test_planning_resume_avoids_completed_roles(self):
+        plan = {"mode": "update-game", "summary": "보너스 미션", "entry": "index.html",
+                "steps": [{"goal": "게임 변경", "files": {"script.js": "write"}}],
+                "tests": [{"name": "무관한 시험", "steps": [
+                    {"do": "click", "selector": "#mute-btn"}, {"do": "reload"},
+                    {"do": "text", "selector": "#mute-btn", "value": "음소거 켜짐"}]}]}
+        task = "다음 보너스 미션"
+        ai = Mock()
+        ai.ask.side_effect = [{"reports": dict.fromkeys(engine.ROLES, "검토"), "plan": plan}, plan, plan]
+        with tempfile.TemporaryDirectory() as folder, patch.dict(engine.os.environ, STUDIO_PLAN_FILE=folder+"/plan.json"):
+            for expected in (2, 3):
+                with self.assertRaisesRegex(engine.Stop, "연속 두 드래그"):
+                    engine.build_plan(ai, task, {}, {})
+                self.assertEqual(ai.ask.call_count, expected)
 
     def test_wait_for_tokens_before_retry(self):
         error = engine.GroqRateLimit({"Retry-After": "5", "x-ratelimit-reset-tokens": "41.79s"})

@@ -92,6 +92,9 @@ def execute(page, action, touch):
                 && state.missionProgress?.longChain === false;
         }""", timeout=2500)
         expect(page.locator("#result")).to_be_hidden()
+    elif kind == "unlock-saved":
+        assert page.evaluate("JSON.parse(localStorage.getItem('dot-chain-v1')).unlocked") >= 2, "레벨 2 미해금"
+        expect(page.locator("#next-level")).to_be_visible()
     elif kind == "reload":
         page.reload(wait_until="load")
     else:
@@ -106,7 +109,7 @@ def mission_observation(page):
     }""")
 
 
-def run_case(browser, origin, entry, scenario, viewport, touch):
+def run_case(browser, origin, entry, scenario, viewport, touch, baseline_bonus_probe=False):
     context = browser.new_context(viewport=viewport, is_mobile=touch, has_touch=touch,
                                   service_workers="block", accept_downloads=False)
     problems = []
@@ -157,6 +160,18 @@ def run_case(browser, origin, entry, scenario, viewport, touch):
             assert page.evaluate("Math.abs(innerWidth - screen.width) <= 2"), "Mobile viewport is missing"
         for index, action in enumerate(scenario["steps"], 1):
             try:
+                if baseline_bonus_probe and interactions and action.get("do") == "text" and action["selector"] == "#score":
+                    continue
+                if baseline_bonus_probe and interactions and action.get("do") == "text" and action["selector"] == "#mission-text":
+                    item = page.locator("#mission-text")
+                    expect(item).to_be_visible()
+                    state = mission_observation(page)
+                    seed = scenario["seed"]["dot-chain-v1"]
+                    initial = json.loads(seed) if isinstance(seed, str) else seed
+                    assert state["moves"] < initial["moves"], "드래그로 이동 횟수가 줄지 않았습니다."
+                    assert item.inner_text().strip() != action["value"], "기준 게임에서도 미션 기대값 일치"
+                    assert not problems, str(problems)
+                    return
                 execute(page, action, touch)
                 if action["do"] in ("drag", "click") and scenario.get("seed", {}).get("dot-chain-v1"):
                     interactions.append({"step": index, "input": page.evaluate("window.__studioInput.slice(-4)"),
@@ -179,6 +194,7 @@ def run_case(browser, origin, entry, scenario, viewport, touch):
                 raise AssertionError(f"Step {index} ({action['do']}): {error}") from None
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), "Horizontal overflow"
         assert not problems, str(problems[:5])
+        assert not baseline_bonus_probe, "기준 게임에서 미션 차이를 관찰하지 못했습니다."
         if scenario.get("capture_mission"):
             print("STUDIO_CONTROL " + json.dumps(mission_observation(page)), flush=True)
     finally:
@@ -231,7 +247,7 @@ def run(root, plan):
                         for scenario in ([] if plan.get("probe_only") else plan["tests"]):
                             label = f"{device} / {scenario['name']}"
                             try:
-                                run_case(browser, origin, plan["entry"], scenario, viewport, touch)
+                                run_case(browser, origin, plan["entry"], scenario, viewport, touch, plan.get("baseline_bonus_probe", False))
                                 print(f"PASS {label}", flush=True)
                             except (AssertionError, BrowserTimeout) as error:
                                 failures.append(f"FAIL {label}: {str(error)[:500]}")
