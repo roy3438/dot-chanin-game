@@ -290,6 +290,11 @@ def validate_plan(plan, inventory):
     require(isinstance(plan, dict) and set(plan) == {"summary", "mode", "entry", "steps", "tests"}, "계획 형식 오류")
     require(string(plan["summary"], 1200) and plan["mode"] in ("update-game", "new-game", "replace-game"),
             "계획 설명 또는 게임 유형 오류")
+    validate_scope(plan, inventory)
+    validate_scenarios(plan["tests"])
+
+
+def validate_scope(plan, inventory):
     used = set()
     steps = plan["steps"]
     require(isinstance(steps, list) and 1 <= len(steps) <= 6, "개발 단계는 1~6개여야 합니다.")
@@ -320,7 +325,9 @@ def validate_plan(plan, inventory):
                 "신규 게임은 games/<이름>/index.html과 그 하위 파일만 생성·수정할 수 있습니다.")
     else:
         require(entry == "index.html", "기존 게임의 진입점은 루트 index.html이어야 합니다.")
-    tests = plan["tests"]
+
+
+def validate_scenarios(tests):
     require(isinstance(tests, list) and 1 <= len(tests) <= 6, "브라우저 시나리오 1~6개가 필요합니다.")
     issues = {}
     for number, scenario in enumerate(tests, 1):
@@ -424,7 +431,7 @@ def bonus_request(task):
     return "보너스 미션" in task and any(word in task for word in ("다음", "다른", "갱신"))
 
 
-def bonus_case(plan):
+def bonus_case(plan, require_restore=False):
     for case in plan["tests"]:
         if not case.get("seed", {}).get("dot-chain-v1"):
             continue
@@ -434,11 +441,71 @@ def bonus_case(plan):
                 rounds.append({})
             elif action["do"] == "text" and rounds:
                 rounds[-1][action["selector"]] = action["value"]
-        if (len(rounds) == 2 and all("#mission-text" in r and r.get("#score", "").isdigit() for r in rounds)
+        persisted = False
+        for pos, action in enumerate(case["steps"]):
+            if not require_restore or action["do"] != "reload":
+                continue
+            if not any(item["do"] == "drag" for item in case["steps"][:pos]):
+                continue
+            prior = {}
+            restored = {}
+            for item in case["steps"][:pos]:
+                if item["do"] == "drag":
+                    prior.clear()
+                elif item["do"] == "text":
+                    prior[item["selector"]] = item["value"]
+            for item in case["steps"][pos + 1:]:
+                if item["do"] in ("drag", "click", "reload", "key"):
+                    break
+                if item["do"] == "text":
+                    restored[item["selector"]] = item["value"]
+            if all(key in prior and restored.get(key) == prior[key] for key in ("#score", "#mission-text")):
+                persisted = True
+        if ((persisted or not require_restore) and len(rounds) == 2 and all("#mission-text" in r and r.get("#score", "").isdigit() for r in rounds)
                 and rounds[0]["#mission-text"] != rounds[1]["#mission-text"]
                 and int(rounds[0]["#score"]) < int(rounds[1]["#score"])):
             return case
-    raise Stop("연속 두 드래그 각각의 #mission-text와 보상 포함 #score 기대값이 필요합니다.")
+    raise Stop("연속 두 드래그 각각의 #mission-text와 보상 포함 #score 기대값, 달성 후 reload 전후 같은 미션·점수 검사가 필요합니다.")
+
+
+def check_draft(plan, inventory, task):
+    if not isinstance(plan, dict) or set(plan) != {"entry", "steps", "mode", "summary", "tests"}:
+        validate_plan(plan, inventory)
+    errors = []
+    checks = [(validate_scope, (plan, inventory)), (validate_scenarios, (plan["tests"],))]
+    if bonus_request(task):
+        checks.append((bonus_case, (plan, True)))
+    for check, args in checks:
+        try:
+            check(*args)
+        except Stop as error:
+            errors.append(error)
+        except (TypeError, KeyError, AttributeError, ValueError):
+            errors.append(Stop(f"{check.__name__}: 기획 자료 구조 오류"))
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise Stop("\n".join(map(str, errors)))
+    validate_task_plan(plan, inventory, task)
+
+
+def prepare_draft(plan):
+    """Combine only adjacent, identical single-file writes before approval."""
+    if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
+        return plan
+    steps = []
+    for step in plan["steps"]:
+        if (steps and isinstance(step, dict) and isinstance(steps[-1], dict)
+                and set(step) == set(steps[-1]) == {"goal", "files"}
+                and isinstance(step["files"], dict) and len(step["files"]) == 1
+                and list(step["files"].values()) == ["write"] and step["files"] == steps[-1]["files"]
+                and string(step["goal"], 500) and string(steps[-1]["goal"], 500)):
+            goal = steps[-1]["goal"] + "\n" + step["goal"]
+            if len(goal) <= 500:
+                steps[-1] = step | {"goal": goal}
+                continue
+        steps.append(step)
+    return plan | {"steps": steps}
 
 
 def save_planning(path, state):
@@ -477,21 +544,27 @@ def build_plan(ai, task, inventory, assets):
         "키보드 전용 시험이면 모바일 사용자를 위한 별도 조작 시나리오도 넣으세요.")
     if bonus_request(task):
         prompt += (" 결정적 보드에서 연속 두 번 드래그해 각각 달성하고 매번 #mission-text의 다른 미션 문구와 "
-                   "#score의 기본점수 및 보상을 합산한 정확한 숫자를 검사하는 단일 시나리오를 포함하세요.")
-    if not state:
+                   "#score의 기본점수 및 보상을 합산한 정확한 숫자를 검사하는 단일 시나리오를 포함하세요. 첫 달성 뒤 reload하고 직전 미션과 점수가 그대로인지 검사하세요.")
+    if state:
+        require(state["task"] == task, "저장된 기획 요청 불일치")
+    reports = state.get("reports")
+    if not (isinstance(reports, dict) and set(reports) == set(ROLES)
+            and all(string(v, 1000) for v in reports.values())):
         result = ai.ask(prompt + ' 위 계획은 plan에, 다섯 역할별 검토는 reports에 담은 객체를 반환하세요.',
                         context | {"roles": ROLES}, 6500)
-        reports = result.get("reports")
-        require(isinstance(reports, dict) and set(reports) == set(ROLES)
-                and all(string(v, 1000) for v in reports.values()), "팀별 검토 형식 오류")
-        state = {"reports": reports, "original": result.get("plan"), "task": task}
+        original = result.get("plan")
+        if original is None and "steps" in result:
+            original = {k: v for k, v in result.items() if k != "reports"}
+        state = {"response": result, "reports": result.get("reports"), "original": original, "task": task}
         save_planning(path, state)
     require(state["task"] == task, "저장된 기획 요청 불일치")
     reports = state["reports"]
-    plan = state.get("candidate", state["original"])
+    require(isinstance(reports, dict) and set(reports) == set(ROLES)
+            and all(string(v, 1000) for v in reports.values()), "팀별 검토 형식 오류")
+    plan = prepare_draft(state.get("candidate", state["original"]))
     payload = context | {"team_reports": reports}
     try:
-        validate_task_plan(plan, inventory, task)
+        check_draft(plan, inventory, task)
     except ScenarioStepsError as error:
         print(f"계획 검증 실패, 해당 시나리오 단계만 한 번 보정: {error}", flush=True)
         affected = {str(n): plan["tests"][n - 1] for n in error.issues}
@@ -508,14 +581,16 @@ def build_plan(ai, task, inventory, assets):
         plan = plan | {"tests": tests}
         state["candidate"] = plan
         save_planning(path, state)
-        validate_task_plan(plan, inventory, task)
+        plan = prepare_draft(plan)
+        check_draft(plan, inventory, task)
     except Stop as error:
         print(f"계획 검증 실패, 한 번 보정: {error}", flush=True)
         plan = ai.ask(prompt + " 검증 오류를 수정하고 전체 계획을 다시 반환하세요.",
                       payload | {"validation_error": str(error), "previous_plan": plan}, 4200)
         state["candidate"] = plan
         save_planning(path, state)
-        validate_task_plan(plan, inventory, task)
+        plan = prepare_draft(plan)
+        check_draft(plan, inventory, task)
     return plan, reports
 
 

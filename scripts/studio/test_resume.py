@@ -8,6 +8,21 @@ import engine
 
 
 class RetryTests(unittest.TestCase):
+    def test_approved_bonus_scenario_and_new_draft(self):
+        def checks(mission, score):
+            return [{"do": "text", "selector": selector, "value": value}
+                    for selector, value in [("#mission-text", mission), ("#score", score)]]
+        drag = {"do": "drag", "selector": "#start", "target": "#end"}
+        first = checks("two", "90")
+        second = checks("three", "180")
+        case = {"seed": {"dot-chain-v1": {"level": 1}}, "steps": [drag, *first, drag, *second]}
+        plan = {"tests": [case]}
+        self.assertIs(engine.bonus_case(plan), case)
+        with self.assertRaises(engine.Stop):
+            engine.bonus_case(plan, require_restore=True)
+        case["steps"] = [drag, *first, {"do": "reload"}, *first, drag, *second]
+        self.assertIs(engine.bonus_case(plan, require_restore=True), case)
+
     def test_issue25_targeted_plan_repair(self):
         visible = {"do": "visible", "selector": "#mission"}
         click = {"do": "click", "selector": "#start"}
