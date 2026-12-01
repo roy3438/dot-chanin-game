@@ -1,0 +1,25 @@
+name: Inspect saved planning response
+on:
+  push:
+    branches: [studio/inspect-plan-46551734605]
+permissions:
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compare stored JSON to plan schema
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/roy3438/dot-chanin-game/actions/artifacts/15441725992/zip > plan.zip
+          python - <<'PY'
+          import json, zipfile
+          state=json.loads(zipfile.ZipFile('plan.zip').read('candidate.json'))
+          for which in ['original','candidate']:
+              plan=state[which]
+              print(which, 'keys', list(plan) if isinstance(plan,dict) else type(plan).__name__)
+              if isinstance(plan,dict):
+                  for i,step in enumerate(plan.get('steps',[]),1):
+                      print(which,i,ascii(step.get('files'))[:1000])
+          PY
